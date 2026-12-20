@@ -15,9 +15,14 @@ services:
   api:
     build: .
     environment:
-      DATABASE_URL: postgres://splitpay:splitpay@db:5432/splitpay?sslmode=disable
+      DATABASE_URL: postgres://splitpay:splitpay@db:5432/splitpay?sslmode=disable&pool_max_conns=${DB_POOL_MAX:-8}
       OTEL_EXPORTER_OTLP_ENDPOINT: http://lgtm:4317
       OTEL_SERVICE_NAME: splitpay
+      # Keep 10% of traces (decided at the root, children follow). Tracing
+      # every request at hundreds per second buries the LGTM container.
+      OTEL_TRACES_SAMPLER: parentbased_traceidratio
+      OTEL_TRACES_SAMPLER_ARG: ${TRACE_SAMPLE:-0.1}
+      LOCK_TIMEOUT: ${LOCK_TIMEOUT:-0}
     ports:
       - "8080:8080"
     depends_on:
