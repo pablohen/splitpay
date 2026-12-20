@@ -43,3 +43,12 @@ func TestSetupIsNoopWithoutEndpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestFanoutWritesToAll(t *testing.T) {
+	var a, b bytes.Buffer
+	log := slog.New(Fanout{slog.NewJSONHandler(&a, nil), slog.NewTextHandler(&b, nil)}).With("k", "v")
+	log.Info("both")
+	if !bytes.Contains(a.Bytes(), []byte(`"k":"v"`)) || !bytes.Contains(b.Bytes(), []byte("k=v")) {
+		t.Fatalf("a=%q b=%q", a.String(), b.String())
+	}
+}

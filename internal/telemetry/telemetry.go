@@ -8,14 +8,19 @@ package telemetry
 import (
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"os"
 	"time"
 
+	"go.opentelemetry.io/contrib/bridges/otelslog"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
+	"go.opentelemetry.io/otel/log/global"
 	"go.opentelemetry.io/otel/propagation"
+	sdklog "go.opentelemetry.io/otel/sdk/log"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -23,7 +28,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-// Setup installs global providers and returns a function that flushes and
+// Setup installs global providers (traces, metrics and logs) and returns a function that flushes and
 // stops them. enabled reports whether anything is exported.
 func Setup(ctx context.Context, service, version string) (shutdown func(context.Context) error, enabled bool, err error) {
 	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{}))
@@ -54,11 +59,68 @@ func Setup(ctx context.Context, service, version string) (shutdown func(context.
 		sdkmetric.WithResource(res),
 	)
 
+	logExp, err := otlploggrpc.New(ctx)
+	if err != nil {
+		_ = tp.Shutdown(ctx)
+		_ = mp.Shutdown(ctx)
+		return noop, false, err
+	}
+	lp := sdklog.NewLoggerProvider(sdklog.WithProcessor(sdklog.NewBatchProcessor(logExp)), sdklog.WithResource(res))
+
 	otel.SetTracerProvider(tp)
 	otel.SetMeterProvider(mp)
+	global.SetLoggerProvider(lp)
 	return func(ctx context.Context) error {
-		return errors.Join(tp.Shutdown(ctx), mp.Shutdown(ctx))
+		return errors.Join(tp.Shutdown(ctx), mp.Shutdown(ctx), lp.Shutdown(ctx))
 	}, true, nil
+}
+
+// Logger builds the app logger: JSON on stdout with trace ids, plus OTLP
+// export (correlated to the active span) when telemetry is on.
+func Logger(w io.Writer, otlp bool, scope string) *slog.Logger {
+	var h slog.Handler = TraceHandler{slog.NewJSONHandler(w, nil)}
+	if otlp {
+		h = Fanout{h, otelslog.NewHandler(scope)}
+	}
+	return slog.New(h)
+}
+
+// Fanout sends every record to all handlers.
+type Fanout []slog.Handler
+
+func (f Fanout) Enabled(ctx context.Context, l slog.Level) bool {
+	for _, h := range f {
+		if h.Enabled(ctx, l) {
+			return true
+		}
+	}
+	return false
+}
+
+func (f Fanout) Handle(ctx context.Context, r slog.Record) error {
+	var errs []error
+	for _, h := range f {
+		if h.Enabled(ctx, r.Level) {
+			errs = append(errs, h.Handle(ctx, r.Clone()))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (f Fanout) WithAttrs(a []slog.Attr) slog.Handler {
+	out := make(Fanout, len(f))
+	for i, h := range f {
+		out[i] = h.WithAttrs(a)
+	}
+	return out
+}
+
+func (f Fanout) WithGroup(n string) slog.Handler {
+	out := make(Fanout, len(f))
+	for i, h := range f {
+		out[i] = h.WithGroup(n)
+	}
+	return out
 }
 
 // TraceHandler adds trace_id and span_id to every log record made with a

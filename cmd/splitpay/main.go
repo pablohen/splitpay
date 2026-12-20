@@ -23,7 +23,7 @@ import (
 var version = "dev"
 
 func main() {
-	log := slog.New(telemetry.TraceHandler{Handler: slog.NewJSONHandler(os.Stdout, nil)})
+	log := telemetry.Logger(os.Stdout, false, "")
 	if err := run(log); err != nil {
 		log.Error("fatal", "err", err)
 		os.Exit(1)
@@ -45,6 +45,7 @@ func run(log *slog.Logger) error {
 			log.Error("telemetry shutdown", "err", err)
 		}
 	}()
+	log = telemetry.Logger(os.Stdout, otelOn, "github.com/pablohen/splitpay")
 	log.Info("telemetry", "otlp", otelOn)
 
 	url := os.Getenv("DATABASE_URL")
