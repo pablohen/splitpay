@@ -12,3 +12,12 @@ services:
       interval: 2s
       timeout: 3s
       retries: 20
+  api:
+    build: .
+    environment:
+      DATABASE_URL: postgres://splitpay:splitpay@db:5432/splitpay?sslmode=disable
+    ports:
+      - "8080:8080"
+    depends_on:
+      db:
+        condition: service_healthy
