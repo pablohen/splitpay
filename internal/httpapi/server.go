@@ -225,6 +225,11 @@ func (s *Server) mutation(w http.ResponseWriter, r *http.Request, scope string, 
 	switch {
 	case errors.Is(err, errKeyReused):
 		writeJSON(w, http.StatusUnprocessableEntity, errBody(err.Error()))
+	case errors.Is(err, ledger.ErrLockTimeout):
+		// Transient: the whole transaction, idempotency key included, was
+		// rolled back, so retrying with the same key is safe and will run.
+		w.Header().Set("Retry-After", "1")
+		writeJSON(w, http.StatusServiceUnavailable, errBody("conta ocupada por outro pagamento; tente de novo com a mesma Idempotency-Key"))
 	case err != nil:
 		s.log.ErrorContext(ctx, "mutation failed", "scope", scope, "err", err)
 		writeJSON(w, http.StatusInternalServerError, errBody("erro interno"))

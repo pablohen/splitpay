@@ -10,18 +10,22 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/pablohen/splitpay/internal/httpapi"
+	"github.com/pablohen/splitpay/internal/ledger"
 	"github.com/pablohen/splitpay/internal/payment"
 	"github.com/pablohen/splitpay/internal/store"
 	"github.com/pablohen/splitpay/internal/testdb"
 )
 
 type client struct {
-	t   *testing.T
-	url string
+	t    *testing.T
+	url  string
+	pool *pgxpool.Pool
 }
 
 func newClient(t *testing.T) *client {
@@ -33,7 +37,7 @@ func newClient(t *testing.T) *client {
 	}
 	srv := httptest.NewServer(httpapi.New(pool, slog.New(slog.NewTextHandler(io.Discard, nil))))
 	t.Cleanup(srv.Close)
-	return &client{t: t, url: srv.URL}
+	return &client{t: t, url: srv.URL, pool: pool}
 }
 
 func (c *client) do(method, path, key string, body any, out any) *http.Response {
@@ -193,5 +197,37 @@ func TestValidationAndNotFound(t *testing.T) {
 	c.company("a", "11222333000181", "SP", "3550308")
 	if res := c.do("POST", "/participants", "dup", map[string]string{"cnpj": "11.222.333/0001-81", "name": "b", "uf": "SP", "municipio_ibge": "3550308"}, nil); res.StatusCode != 409 {
 		t.Fatalf("duplicate: %d", res.StatusCode)
+	}
+}
+
+// A payment that times out on a busy account answers 503 + Retry-After and
+// does not burn the idempotency key: the same key works once it is free.
+func TestBusyAccountReturns503AndKeyStaysUsable(t *testing.T) {
+	payment.SetLockTimeout(50 * time.Millisecond)
+	t.Cleanup(func() { payment.SetLockTimeout(0) })
+	c := newClient(t)
+	sup := c.company("sup", "11222333000181", "MG", "3106200")
+	buyer := c.company("buyer", "11444777000161", "SP", "3550308")
+	c.do("POST", "/participants/"+buyer.ID+"/deposits", "dep", map[string]int{"amount": 100_000}, nil)
+
+	ctx := context.Background()
+	blocker, err := c.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ledger.Lock(ctx, blocker, ledger.Wallet(sup.ID)); err != nil {
+		t.Fatal(err)
+	}
+	body := map[string]any{"payer_id": buyer.ID, "supplier_id": sup.ID, "base": 10_000}
+	res := c.do("POST", "/payments", "busy-key", body, nil)
+	if res.StatusCode != http.StatusServiceUnavailable || res.Header.Get("Retry-After") != "1" {
+		t.Fatalf("busy: %d retry-after=%q", res.StatusCode, res.Header.Get("Retry-After"))
+	}
+	_ = blocker.Rollback(ctx)
+
+	var p payment.Payment
+	res = c.do("POST", "/payments", "busy-key", body, &p)
+	if res.StatusCode != http.StatusCreated || res.Header.Get("Idempotent-Replayed") != "" || p.ID == "" {
+		t.Fatalf("retry with same key: %d replayed=%q", res.StatusCode, res.Header.Get("Idempotent-Replayed"))
 	}
 }
