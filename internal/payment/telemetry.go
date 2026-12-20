@@ -50,6 +50,8 @@ func outcomeOf(err error) string {
 		return "not_found"
 	case errors.Is(err, ledger.ErrInsufficientFunds):
 		return "insufficient_funds"
+	case errors.Is(err, ledger.ErrLockTimeout):
+		return "busy"
 	}
 	return "error"
 }

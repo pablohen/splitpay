@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -19,6 +20,15 @@ import (
 	"github.com/pablohen/splitpay/internal/store"
 	"github.com/pablohen/splitpay/internal/tax"
 )
+
+var lockTimeout atomic.Int64 // nanoseconds; 0 waits forever
+
+// SetLockTimeout bounds how long Pay waits for row locks held by other
+// transactions; past it Pay fails with ledger.ErrLockTimeout. Zero disables.
+func SetLockTimeout(d time.Duration) { lockTimeout.Store(int64(d)) }
+
+// LockTimeout returns the current bound.
+func LockTimeout() time.Duration { return time.Duration(lockTimeout.Load()) }
 
 var (
 	ErrNotFound      = errors.New("not found")
@@ -207,6 +217,16 @@ func pay(ctx context.Context, tx pgx.Tx, req PayRequest) (Payment, error) {
 	}
 	if err := ledger.Ensure(ctx, tx, ledger.GovIBSAccounts(payer.UF, payer.MunicipioIBGE)...); err != nil {
 		return Payment{}, err
+	}
+
+	// Bound how long we wait for another payment's row locks. Without this, a
+	// queue on one very busy supplier holds pool connections and stalls every
+	// other request (see README, load test). set_config(..., true) lasts until
+	// the transaction ends.
+	if d := LockTimeout(); d > 0 {
+		if _, err := tx.Exec(ctx, `SELECT set_config('lock_timeout', $1, true)`, fmt.Sprintf("%dms", d.Milliseconds())); err != nil {
+			return Payment{}, err
+		}
 	}
 
 	// Lock every non-hot account this payment touches before reading any

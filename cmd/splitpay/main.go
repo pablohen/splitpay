@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -63,6 +64,13 @@ func run(log *slog.Logger) error {
 	if err := store.WithTx(ctx, pool, func(tx pgx.Tx) error { return payment.Bootstrap(ctx, tx) }); err != nil {
 		return err
 	}
+
+	lockTimeout, err := time.ParseDuration(envOr("LOCK_TIMEOUT", "0"))
+	if err != nil {
+		return fmt.Errorf("LOCK_TIMEOUT: %w", err)
+	}
+	payment.SetLockTimeout(lockTimeout)
+	log.Info("config", "lock_timeout", lockTimeout.String())
 
 	addr := ":" + envOr("PORT", "8080")
 	srv := &http.Server{

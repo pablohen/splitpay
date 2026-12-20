@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -241,5 +242,42 @@ func TestConcurrentSmartPaymentsNeverDoubleSpendCredits(t *testing.T) {
 	}
 	if d := e.balances(dist.ID); d.CBSCredit != 0 || d.IBSCredit != 0 {
 		t.Fatalf("dist credits %+v", d)
+	}
+}
+
+// While another transaction holds the supplier's wallet, a payment with a
+// lock timeout must give up quickly with ErrLockTimeout and write nothing.
+func TestLockTimeout(t *testing.T) {
+	e := newEnv(t)
+	sup := e.company("111111110001", "Fornecedor", "MG", "3106200", 0)
+	buyer := e.company("222222220001", "Comprador", "SP", "3550308", 100_000)
+
+	blocker, err := e.pool.Begin(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ledger.Lock(e.ctx, blocker, ledger.Wallet(sup.ID)); err != nil {
+		t.Fatal(err)
+	}
+
+	payment.SetLockTimeout(50 * time.Millisecond)
+	t.Cleanup(func() { payment.SetLockTimeout(0) })
+	start := time.Now()
+	_, err = e.pay(payment.PayRequest{PayerID: buyer.ID, SupplierID: sup.ID, Base: 10_000})
+	if !errors.Is(err, ledger.ErrLockTimeout) {
+		t.Fatalf("want ErrLockTimeout, got %v", err)
+	}
+	if took := time.Since(start); took > time.Second {
+		t.Fatalf("gave up after %v", took)
+	}
+	if b := e.balances(buyer.ID); b.Wallet != 100_000 {
+		t.Fatalf("timed-out payment moved money: %+v", b)
+	}
+
+	if err := blocker.Rollback(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.pay(payment.PayRequest{PayerID: buyer.ID, SupplierID: sup.ID, Base: 10_000}); err != nil {
+		t.Fatalf("after release: %v", err)
 	}
 }
