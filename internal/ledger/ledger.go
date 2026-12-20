@@ -14,9 +14,23 @@ import (
 	"slices"
 
 	"github.com/jackc/pgx/v5"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/pablohen/splitpay/internal/money"
 )
+
+var tracer = otel.Tracer("github.com/pablohen/splitpay/internal/ledger")
+
+func endSpan(span trace.Span, err error) {
+	if err != nil && !errors.Is(err, ErrInsufficientFunds) {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+	}
+	span.End()
+}
 
 // Asset is what an account holds.
 type Asset string
@@ -109,7 +123,9 @@ var (
 // Lock loads the accounts and locks the rows of the non-hot ones until the
 // transaction ends. Rows are locked in ID order, the same order in every
 // transaction, so two transactions can never wait on each other in a cycle.
-func Lock(ctx context.Context, tx pgx.Tx, ids ...string) (map[string]Account, error) {
+func Lock(ctx context.Context, tx pgx.Tx, ids ...string) (_ map[string]Account, err error) {
+	ctx, span := tracer.Start(ctx, "ledger.lock", trace.WithAttributes(attribute.Int("ledger.accounts", len(ids))))
+	defer func() { endSpan(span, err) }()
 	ids = slices.Clone(ids)
 	slices.Sort(ids)
 	ids = slices.Compact(ids)
@@ -164,7 +180,10 @@ type Posting struct {
 // Post writes one balanced entry and updates balances. Zero postings are
 // dropped. It returns ErrInsufficientFunds, without writing, when a
 // non-negative account would go below zero.
-func Post(ctx context.Context, tx pgx.Tx, kind, ref string, postings []Posting) (int64, error) {
+func Post(ctx context.Context, tx pgx.Tx, kind, ref string, postings []Posting) (_ int64, err error) {
+	ctx, span := tracer.Start(ctx, "ledger.post", trace.WithAttributes(
+		attribute.String("ledger.kind", kind), attribute.Int("ledger.postings", len(postings))))
+	defer func() { endSpan(span, err) }()
 	postings = slices.DeleteFunc(slices.Clone(postings), func(p Posting) bool { return p.Amount == 0 })
 	if len(postings) == 0 {
 		return 0, ErrEmptyEntry

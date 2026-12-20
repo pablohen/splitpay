@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/pablohen/splitpay/internal/ledger"
 	"github.com/pablohen/splitpay/internal/money"
@@ -168,7 +170,19 @@ type Payment struct {
 //     mode; the supplier gets the base plus the credits it used, as cash;
 //   - the supplier's used credits are consumed, and the payer earns credits
 //     for all the tax on this purchase, since it is now extinguished.
-func Pay(ctx context.Context, tx pgx.Tx, req PayRequest) (Payment, error) {
+func Pay(ctx context.Context, tx pgx.Tx, req PayRequest) (p Payment, err error) {
+	ctx, span := tracer.Start(ctx, "payment.settle", trace.WithAttributes(
+		attribute.String("splitpay.mode", req.Mode),
+		attribute.String("splitpay.profile", req.Profile),
+	))
+	defer func() {
+		observe(ctx, span, req, p, err)
+		span.End()
+	}()
+	return pay(ctx, tx, req)
+}
+
+func pay(ctx context.Context, tx pgx.Tx, req PayRequest) (Payment, error) {
 	mode, err := tax.ParseMode(req.Mode)
 	if err != nil {
 		return Payment{}, invalid("%v", err)

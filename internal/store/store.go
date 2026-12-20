@@ -10,17 +10,32 @@ import (
 	"sort"
 	"time"
 
+	"github.com/exaring/otelpgx"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
 )
+
+var txRetries, _ = otel.Meter("github.com/pablohen/splitpay/internal/store").Int64Counter("splitpay.tx.retries",
+	metric.WithDescription("Transactions retried after a deadlock or serialization failure"), metric.WithUnit("{retry}"))
+
+// RecordPoolStats exports pgxpool metrics (call once, for the app's pool).
+func RecordPoolStats(pool *pgxpool.Pool) error { return otelpgx.RecordStats(pool) }
 
 //go:embed migrations/*.sql
 var migrations embed.FS
 
 // Open connects and migrates.
 func Open(ctx context.Context, url string) (*pgxpool.Pool, error) {
-	pool, err := pgxpool.New(ctx, url)
+	cfg, err := pgxpool.ParseConfig(url)
+	if err != nil {
+		return nil, err
+	}
+	cfg.ConnConfig.Tracer = otelpgx.NewTracer()
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -81,9 +96,11 @@ func WithTx(ctx context.Context, pool *pgxpool.Pool, fn func(pgx.Tx) error) erro
 	var err error
 	for i := range attempts {
 		err = pgx.BeginFunc(ctx, pool, fn)
-		if !retryable(err) {
+		code, ok := retryable(err)
+		if !ok {
 			return err
 		}
+		txRetries.Add(ctx, 1, metric.WithAttributes(attribute.String("sqlstate", code)))
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -93,15 +110,15 @@ func WithTx(ctx context.Context, pool *pgxpool.Pool, fn func(pgx.Tx) error) erro
 	return err
 }
 
-func retryable(err error) bool {
+func retryable(err error) (string, bool) {
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) {
-		switch pgErr.SQLState() {
+		switch code := pgErr.SQLState(); code {
 		case "40001", "40P01": // serialization_failure, deadlock_detected
-			return true
+			return code, true
 		}
 	}
-	return false
+	return "", false
 }
 
 // IsUniqueViolation reports a duplicate key error.
