@@ -14,6 +14,7 @@ import (
 	"slices"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -25,7 +26,10 @@ import (
 var tracer = otel.Tracer("github.com/pablohen/splitpay/internal/ledger")
 
 func endSpan(span trace.Span, err error) {
-	if err != nil && !errors.Is(err, ErrInsufficientFunds) {
+	if errors.Is(err, ErrLockTimeout) {
+		span.SetAttributes(attribute.Bool("ledger.lock_timeout", true))
+	}
+	if err != nil && !errors.Is(err, ErrInsufficientFunds) && !errors.Is(err, ErrLockTimeout) {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
 	}
@@ -118,7 +122,21 @@ var (
 	ErrUnbalanced        = errors.New("ledger: entry does not balance")
 	ErrInsufficientFunds = errors.New("ledger: insufficient funds")
 	ErrEmptyEntry        = errors.New("ledger: entry has no postings")
+	// ErrLockTimeout means another transaction held one of the accounts for
+	// longer than the transaction's lock_timeout. Nothing was written; the
+	// caller may retry later.
+	ErrLockTimeout = errors.New("ledger: account busy (lock timeout)")
 )
+
+// lockErr turns Postgres' lock_not_available (raised when lock_timeout
+// expires) into ErrLockTimeout.
+func lockErr(err error) error {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.SQLState() == "55P03" {
+		return fmt.Errorf("%w: %s", ErrLockTimeout, pgErr.Message)
+	}
+	return err
+}
 
 // Lock loads the accounts and locks the rows of the non-hot ones until the
 // transaction ends. Rows are locked in ID order, the same order in every
@@ -137,10 +155,10 @@ func Lock(ctx context.Context, tx pgx.Tx, ids ...string) (_ map[string]Account, 
 		ORDER BY id
 		FOR UPDATE`, ids)
 	if err != nil {
-		return nil, err
+		return nil, lockErr(err)
 	}
 	if err := scanAccounts(rows, out); err != nil {
-		return nil, err
+		return nil, lockErr(err)
 	}
 	rows, err = tx.Query(ctx, `
 		SELECT id, asset, allow_negative, hot, 0 FROM accounts
