@@ -16,8 +16,45 @@ services:
     build: .
     environment:
       DATABASE_URL: postgres://splitpay:splitpay@db:5432/splitpay?sslmode=disable
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://lgtm:4317
+      OTEL_SERVICE_NAME: splitpay
     ports:
       - "8080:8080"
     depends_on:
       db:
         condition: service_healthy
+      lgtm:
+        condition: service_started
+
+  # Grafana + Tempo (traces) + Prometheus (metrics) + Loki (logs) with an
+  # OTLP collector in front. Dev/demo only. UI: http://localhost:3000
+  lgtm:
+    image: grafana/otel-lgtm:0.44.0
+    ports:
+      - "3000:3000"   # Grafana
+      - "4317:4317"   # OTLP gRPC
+      - "4318:4318"   # OTLP HTTP
+      - "9090:9090"   # Prometheus (also receives k6 remote write)
+    environment:
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /otel-lgtm/grafana/conf/provisioning/dashboards/custom/splitpay.json
+    volumes:
+      - ./deploy/grafana/splitpay.json:/otel-lgtm/grafana/conf/provisioning/dashboards/custom/splitpay.json:ro
+      - ./deploy/grafana/dashboards.yaml:/otel-lgtm/grafana/conf/provisioning/dashboards/custom.yaml:ro
+
+  # Load test, only with `--profile load` (see `make load`). Sends its own
+  # metrics to the LGTM Prometheus so they share the dashboard.
+  k6:
+    image: grafana/k6:2.4.0
+    profiles: ["load"]
+    volumes:
+      - ./loadtest:/scripts:ro
+    environment:
+      API: http://api:8080
+      RATE: ${RATE:-150}
+      DURATION: ${DURATION:-1m}
+      HOTSPOT_RATE: ${HOTSPOT_RATE:-}
+      K6_PROMETHEUS_RW_SERVER_URL: http://lgtm:9090/api/v1/write
+      K6_PROMETHEUS_RW_TREND_STATS: p(95),p(99),max
+    command: run -o experimental-prometheus-rw --tag testid=splitpay /scripts/payments.js
+    depends_on:
+      - api
