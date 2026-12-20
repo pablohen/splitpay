@@ -10,10 +10,16 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/pablohen/splitpay/internal/ledger"
 	"github.com/pablohen/splitpay/internal/money"
@@ -24,11 +30,15 @@ import (
 
 const maxBody = 64 << 10
 
+var replays, _ = otel.Meter("github.com/pablohen/splitpay/internal/httpapi").Int64Counter("splitpay.idempotency.replays",
+	metric.WithDescription("Mutations answered from a stored idempotent response"), metric.WithUnit("{request}"))
+
 // Server handles the API.
 type Server struct {
-	pool *pgxpool.Pool
-	log  *slog.Logger
-	mux  *http.ServeMux
+	pool    *pgxpool.Pool
+	log     *slog.Logger
+	mux     *http.ServeMux
+	handler http.Handler
 }
 
 // New wires the routes.
@@ -44,15 +54,33 @@ func New(pool *pgxpool.Pool, log *slog.Logger) *Server {
 	s.mux.HandleFunc("POST /payments", s.pay)
 	s.mux.HandleFunc("GET /payments/{id}", s.getPayment)
 	s.mux.HandleFunc("GET /reconciliation", s.reconcile)
+
+	// otelhttp opens the server span (continuing a caller's traceparent),
+	// the access log runs inside it so log lines carry the trace_id, and the
+	// route middleware names the span after the matched pattern.
+	s.handler = otelhttp.NewHandler(s.accessLog(otelhttp.RouteMiddleware(s.mux)), "http.server",
+		otelhttp.WithRouteTracking(),
+		otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
+			if r.Pattern != "" {
+				return r.Pattern
+			}
+			return r.Method
+		}),
+		otelhttp.WithFilter(func(r *http.Request) bool { return r.URL.Path != "/healthz" }),
+	)
 	return s
 }
 
-func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	start := time.Now()
-	rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
-	s.mux.ServeHTTP(rec, r)
-	s.log.Info("request", "method", r.Method, "path", r.URL.Path, "status", rec.status,
-		"ms", time.Since(start).Milliseconds(), "replayed", rec.Header().Get("Idempotent-Replayed") != "")
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.handler.ServeHTTP(w, r) }
+
+func (s *Server) accessLog(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
+		s.log.InfoContext(r.Context(), "request", "method", r.Method, "path", r.URL.Path, "status", rec.status,
+			"ms", time.Since(start).Milliseconds(), "replayed", rec.Header().Get("Idempotent-Replayed") != "")
+	})
 }
 
 type statusRecorder struct {
@@ -89,18 +117,18 @@ func (s *Server) createParticipant(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) getParticipant(w http.ResponseWriter, r *http.Request) {
 	p, err := payment.GetParticipant(r.Context(), s.pool, r.PathValue("id"))
-	s.respond(w, http.StatusOK, p, err)
+	s.respond(r.Context(), w, http.StatusOK, p, err)
 }
 
 func (s *Server) getBalances(w http.ResponseWriter, r *http.Request) {
 	b, err := payment.GetBalances(r.Context(), s.pool, r.PathValue("id"))
-	s.respond(w, http.StatusOK, b, err)
+	s.respond(r.Context(), w, http.StatusOK, b, err)
 }
 
 func (s *Server) getStatement(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if _, err := payment.GetParticipant(r.Context(), s.pool, id); err != nil {
-		s.respond(w, 0, nil, err)
+		s.respond(r.Context(), w, 0, nil, err)
 		return
 	}
 	accounts := map[string]string{"wallet": ledger.Wallet(id), "cbs_credit": ledger.CBSCredit(id), "ibs_credit": ledger.IBSCredit(id)}
@@ -121,7 +149,7 @@ func (s *Server) getStatement(w http.ResponseWriter, r *http.Request) {
 	if lines == nil {
 		lines = []ledger.Line{}
 	}
-	s.respond(w, http.StatusOK, map[string]any{"account": account, "lines": lines}, err)
+	s.respond(r.Context(), w, http.StatusOK, map[string]any{"account": account, "lines": lines}, err)
 }
 
 func (s *Server) deposit(w http.ResponseWriter, r *http.Request) {
@@ -149,7 +177,7 @@ func (s *Server) pay(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) getPayment(w http.ResponseWriter, r *http.Request) {
 	p, err := payment.GetPayment(r.Context(), s.pool, r.PathValue("id"))
-	s.respond(w, http.StatusOK, p, err)
+	s.respond(r.Context(), w, http.StatusOK, p, err)
 }
 
 func (s *Server) reconcile(w http.ResponseWriter, r *http.Request) {
@@ -158,7 +186,7 @@ func (s *Server) reconcile(w http.ResponseWriter, r *http.Request) {
 	if err == nil && !rep.OK {
 		status = http.StatusConflict
 	}
-	s.respond(w, status, rep, err)
+	s.respond(r.Context(), w, status, rep, err)
 }
 
 // --- plumbing ---
@@ -198,10 +226,12 @@ func (s *Server) mutation(w http.ResponseWriter, r *http.Request, scope string, 
 	case errors.Is(err, errKeyReused):
 		writeJSON(w, http.StatusUnprocessableEntity, errBody(err.Error()))
 	case err != nil:
-		s.log.Error("mutation failed", "scope", scope, "err", err)
+		s.log.ErrorContext(ctx, "mutation failed", "scope", scope, "err", err)
 		writeJSON(w, http.StatusInternalServerError, errBody("erro interno"))
 	default:
+		trace.SpanFromContext(ctx).SetAttributes(attribute.Bool("idempotency.replayed", res.replayed))
 		if res.replayed {
+			replays.Add(ctx, 1, metric.WithAttributes(attribute.String("scope", scopeKind(scope))))
 			w.Header().Set("Idempotent-Replayed", "true")
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -237,7 +267,7 @@ func statusFor(err error) int {
 	return 0
 }
 
-func (s *Server) respond(w http.ResponseWriter, okStatus int, v any, err error) {
+func (s *Server) respond(ctx context.Context, w http.ResponseWriter, okStatus int, v any, err error) {
 	if err == nil {
 		writeJSON(w, okStatus, v)
 		return
@@ -246,7 +276,7 @@ func (s *Server) respond(w http.ResponseWriter, okStatus int, v any, err error) 
 		writeJSON(w, status, errBody(err.Error()))
 		return
 	}
-	s.log.Error("request failed", "err", err)
+	s.log.ErrorContext(ctx, "request failed", "err", err)
 	writeJSON(w, http.StatusInternalServerError, errBody("erro interno"))
 }
 
@@ -256,4 +286,12 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+// scopeKind drops the per-participant suffix so metric labels stay bounded.
+func scopeKind(scope string) string {
+	if i := strings.IndexByte(scope, ':'); i >= 0 {
+		return scope[:i]
+	}
+	return scope
 }

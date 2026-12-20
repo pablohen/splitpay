@@ -16,10 +16,14 @@ import (
 	"github.com/pablohen/splitpay/internal/httpapi"
 	"github.com/pablohen/splitpay/internal/payment"
 	"github.com/pablohen/splitpay/internal/store"
+	"github.com/pablohen/splitpay/internal/telemetry"
 )
 
+// version is set at build time with -ldflags "-X main.version=...".
+var version = "dev"
+
 func main() {
-	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	log := slog.New(telemetry.TraceHandler{Handler: slog.NewJSONHandler(os.Stdout, nil)})
 	if err := run(log); err != nil {
 		log.Error("fatal", "err", err)
 		os.Exit(1)
@@ -30,6 +34,19 @@ func run(log *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	shutdownTelemetry, otelOn, err := telemetry.Setup(ctx, "splitpay", version)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := shutdownTelemetry(ctx); err != nil {
+			log.Error("telemetry shutdown", "err", err)
+		}
+	}()
+	log.Info("telemetry", "otlp", otelOn)
+
 	url := os.Getenv("DATABASE_URL")
 	if url == "" {
 		url = "postgres://splitpay:splitpay@localhost:55432/splitpay?sslmode=disable"
@@ -39,6 +56,9 @@ func run(log *slog.Logger) error {
 		return err
 	}
 	defer pool.Close()
+	if err := store.RecordPoolStats(pool); err != nil {
+		return err
+	}
 	if err := store.WithTx(ctx, pool, func(tx pgx.Tx) error { return payment.Bootstrap(ctx, tx) }); err != nil {
 		return err
 	}
