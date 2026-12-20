@@ -43,6 +43,7 @@ Somando a cadeia inteira, o governo recebe exatamente o imposto sobre a venda fi
 | Deadlock e serialização | `WithTx` repete a transação em `40001`/`40P01`. |
 | Gargalos | OpenTelemetry de ponta a ponta e teste de carga com k6 (veja abaixo). A investigação desmentiu a primeira hipótese e achou a causa real. |
 | Lock segurado por muito tempo | `LOCK_TIMEOUT` opcional: ao estourar, responde 503 + `Retry-After` e não grava a chave de idempotência, então o retry executa. |
+| Sobrecarga | `ACQUIRE_TIMEOUT` opcional: sem conexão livre no prazo, escrita ou leitura recebe 503 na hora em vez de entrar numa fila que não se desfaz. Medido abaixo. |
 | Auditoria | `GET /reconciliation` recalcula tudo a partir dos lançamentos num snapshot `REPEATABLE READ`: lançamentos desbalanceados, contas com saldo divergente e total por ativo (que deve ser zero). |
 | Invariantes do cálculo | Testes de fuzz (`FuzzSplitInvariants`, `FuzzAllocateSumsToTotal`) também rodam no CI. |
 
@@ -116,9 +117,26 @@ Esta seção corrige uma primeira leitura errada, e o caminho até a resposta é
 3. **O que pesava de verdade: rastrear 100% das requisições.** O container LGTM tinha acumulado 5,8 GB de traces e usava 129% de CPU **com a API parada**, disputando a máquina com o Postgres. Com amostragem de 10% (`OTEL_TRACES_SAMPLER=parentbased_traceidratio`) e o LGTM recriado, o mesmo cenário de 500/s com hotspot passou de p95 de segundos para **6 a 8 ms**. As medições anteriores também eram injustas: o banco crescia de uma rodada para a outra (até 1,5 milhão de lançamentos).
 4. **O que sobra: colapso metaestável.** Em 1 de 6 rodadas idênticas, o sistema entrou numa fila que não se desfez até o fim: 309 req/s, p95 de 3,9 s. Perto desse nível de carga, um soluço passageiro (checkpoint, GC, flush do LGTM) alonga as transações, a capacidade cai abaixo da carga oferecida e a fila no pool não se recupera. O `lock_timeout` não atua aqui porque a fila não está no lock, está no pool.
 
-Próximo passo, não implementado: **limitar a espera por conexão** (timeout no `Acquire` do pool → 503), que corta a fila exatamente onde ela se forma. O `LOCK_TIMEOUT` continua disponível como proteção contra uma transação que segure lock por muito tempo, e vem desligado por padrão.
+### Cortando a fila na porta: `ACQUIRE_TIMEOUT`
 
-Variáveis do stack: `LOCK_TIMEOUT` (ex.: `100ms`; `0` desliga), `DB_POOL_MAX` (padrão 8), `TRACE_SAMPLE` (padrão `0.1`).
+Se a fila se forma na espera por conexão, o lugar de cortá-la é ali. Com `ACQUIRE_TIMEOUT`, uma requisição que não consegue conexão dentro do prazo recebe **503 + `Retry-After`** sem executar nada, e a chave de idempotência não é gravada. Isso vale para escritas e leituras: na primeira versão só as escritas tinham limite, e as leituras, que esperavam sem prazo, tomavam as conexões que os pagamentos recusados liberavam.
+
+Para medir, a API rodou direto no macOS, com o Postgres e o k6 no Docker. Foram 700 pagamentos/s mais o hotspot, em rodadas de 30 s com o banco zerado:
+
+| `ACQUIRE_TIMEOUT` | Rodadas | Liquidados/s | p95 `payments` | Iterações descartadas pelo k6 | Recusados com 503 |
+|---|---|---|---|---|---|
+| desligado | 4 | 101 a 496 (média 273) | 1,1 a 6,5 s | 16.907 a 31.086 | 0 |
+| 10 ms | 3 | 322 a 530 (média 410) | 28 a 37 ms | 0 a 24 | 41 a 65% dos pagamentos |
+| 50 ms | 3 | 144 a 419 (média 307) | 72 a 105 ms | 9 a 172 | 54 a 84% dos pagamentos |
+
+- **Sem limite, colapsou nas 4 rodadas.** A fila no pool cresce até o fim, a latência vai a segundos e o k6 fica sem usuários virtuais para manter a taxa.
+- **Com 10 ms, nunca colapsou.** Quem é atendido sai em dezenas de milissegundos, o excesso recebe 503 na hora, e a vazão útil média foi maior do que sem limite. Recusar rápido custa menos que enfileirar.
+- **Prazo maior é pior.** Com 50 ms, cada requisição recusada ainda passou 50 ms esperando, e a fila que sobra deixa as transações mais lentas.
+- A vazão útil varia bastante entre rodadas idênticas. Atravessar a fronteira da VM do Docker a cada comando SQL deixa as transações mais lentas, então o teto do pool (8 conexões) fica perto de 500 transações/s. Comparando com a outra montagem: lá, com a API dentro do Docker, o teto passou de 850.
+
+**Ponto em aberto:** com a API dentro do Docker, o limite não disparou nenhuma vez, nem com 10 ms, embora os traces mostrem esperas de 48 ms terminando em sucesso. O mesmo código, rodando no macOS ou num teste com 64 goroutines disputando 8 conexões, recusa como esperado (espera máxima de 15 ms para um limite de 10 ms). Fora do Docker, a única explicação que encontrei é o prazo disparar atrasado dentro da VM. Ainda não confirmei isso.
+
+Por isso os dois limites vêm desligados por padrão. Variáveis do stack: `ACQUIRE_TIMEOUT` (ex.: `10ms`), `LOCK_TIMEOUT` (ex.: `100ms`), `DB_POOL_MAX` (padrão 8), `TRACE_SAMPLE` (padrão `0.1`), `API` (alvo do k6).
 
 ## API
 
@@ -154,6 +172,6 @@ deploy/grafana/    dashboard provisionado
 ## Próximos passos
 
 - Outbox transacional e publicação de eventos (`payment.settled`) em NATS ou Kafka
-- Timeout no `Acquire` do pool com 503, contra o colapso metaestável visto no teste de carga
+- Entender por que o `ACQUIRE_TIMEOUT` não dispara com a API dentro do Docker
 - Estorno e devolução (lançamento reverso, com crédito devolvido)
 - Motor de regras em Rust para alíquotas por NCM e regimes específicos
