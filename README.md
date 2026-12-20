@@ -41,7 +41,8 @@ Somando a cadeia inteira, o governo recebe exatamente o imposto sobre a venda fi
 | Contas quentes | Contas do governo e do sistema são tocadas por todo pagamento. Travar a linha delas serializaria tudo, então elas não guardam saldo corrente: o saldo é `SUM(postings)`. |
 | Retry do cliente | `Idempotency-Key` obrigatório nos POST. A chave é gravada **na mesma transação** do pagamento: uma requisição concorrente com a mesma chave espera no índice único e recebe a resposta guardada (`Idempotent-Replayed: true`). A mesma chave com outro corpo dá 422. Erros de negócio (4xx) também são guardados, e o trabalho roda num *savepoint* para desfazer só ele. |
 | Deadlock e serialização | `WithTx` repete a transação em `40001`/`40P01`. |
-| Gargalos | OpenTelemetry de ponta a ponta e teste de carga com k6 (veja abaixo). Foi assim que apareceu o limite do fornecedor quente. |
+| Gargalos | OpenTelemetry de ponta a ponta e teste de carga com k6 (veja abaixo). A investigação desmentiu a primeira hipótese e achou a causa real. |
+| Lock segurado por muito tempo | `LOCK_TIMEOUT` opcional: ao estourar, responde 503 + `Retry-After` e não grava a chave de idempotência, então o retry executa. |
 | Auditoria | `GET /reconciliation` recalcula tudo a partir dos lançamentos num snapshot `REPEATABLE READ`: lançamentos desbalanceados, contas com saldo divergente e total por ativo (que deve ser zero). |
 | Invariantes do cálculo | Testes de fuzz (`FuzzSplitInvariants`, `FuzzAllocateSumsToTotal`) também rodam no CI. |
 
@@ -69,6 +70,7 @@ Cada teste de integração cria e apaga o próprio banco. `go test -short ./...`
 - **Métricas de negócio:** pagamentos por modo e resultado, imposto retido por tributo, créditos usados no split inteligente, valor por pagamento, replays de idempotência e retries de transação.
 - **Métricas técnicas:** latência HTTP por rota (`http.route` com os padrões do `ServeMux`) e o pool do pgx.
 - **Logs:** JSON no stdout e também via OTLP para o Loki, com `trace_id` e `span_id`, então do log se chega ao trace.
+- **Amostragem:** no compose, 10% dos traces (decidido na raiz). Rastrear tudo a centenas de req/s custou caro, veja os resultados abaixo.
 - **Sem custo quando desligado:** sem `OTEL_EXPORTER_OTLP_ENDPOINT`, os providers ficam no-op. Os testes e o `make run` não exportam nada.
 
 ## Teste de carga (k6)
@@ -77,6 +79,7 @@ Cada teste de integração cria e apaga o próprio banco. `go test -short ./...`
 make load                                  # 150 pagamentos/s por 1 min
 RATE=500 DURATION=30s make load            # mais pesado
 RATE=500 HOTSPOT_RATE=0 make load          # sem o fornecedor quente
+make reset-data                            # zera o banco entre rodadas
 ```
 
 O [script](loadtest/payments.js) usa taxa de chegada constante (modelo aberto: se o servidor ficar lento, aparece como latência e iterações descartadas, em vez de o teste desacelerar junto). Ele cria 100 empresas e roda quatro cenários ao mesmo tempo:
@@ -92,24 +95,30 @@ No fim, o teardown roda a conciliação completa, e o teste **falha se o ledger 
 
 ### Resultados
 
-Medido num Mac com Apple M2, com tudo (k6, API, Postgres e LGTM) dividindo 8 CPUs no Docker. Os números valem como comparação entre execuções, não como benchmark absoluto.
+Medido num Mac com Apple M2, com tudo (k6, API, Postgres e LGTM) dividindo 8 CPUs no Docker. Cada rodada começa com o banco zerado (`make reset-data`), pool de 8 conexões e 10% dos traces amostrados. Os números valem como comparação entre execuções, não como benchmark absoluto.
 
 | Carga | req/s servidas | p95 `payments` | p95 `hotspot` | Falhas | Conciliação |
 |---|---|---|---|---|---|
-| `RATE=150` (padrão) | 269 | 9,4 ms | 10,1 ms | 0 | ok |
-| `RATE=500`, sem hotspot | 737 | 17,9 ms | n/a | 0 | ok |
-| `RATE=500`, hotspot 125/s | 739 | 890 ms | 930 ms | 0 (3.713 iterações descartadas) | ok |
-| só hotspot, 250/s | n/a | n/a | 13,6 ms | 0 | ok |
+| `RATE=150` (padrão), 1 min | 269 | 7,1 ms | 7,6 ms | 0 | ok |
+| `RATE=500`, sem hotspot | 760 | 6,6 ms | n/a | 0 | ok |
+| `RATE=500`, hotspot 125/s (5 de 6 rodadas) | ~880 | 6,3 a 8,3 ms | 6,7 a 7,0 ms | 0 | ok |
+| `RATE=500`, hotspot 125/s (1 de 6 rodadas) | 309 | 3,9 s | 4,0 s | 0 (15.483 iterações descartadas) | ok |
+| hotspot 250/s (com `payments` a 20/s) | 283 | 7,1 ms | 7,6 ms | 0 | ok |
 
-Em nenhuma execução houve erro, replay divergente ou retry de transação por deadlock, e a conciliação sempre fechou em zero.
+Em nenhuma rodada houve erro, replay divergente ou retry por deadlock, e a conciliação sempre fechou em zero.
 
-**O que a observabilidade mostrou.** Com `RATE=500`, a latência foi para quase 1 s. O pool do pgx (8 conexões, o padrão de uma por CPU) aparecia como gargalo: 61% das requisições esperavam por conexão, em média 655 ms. Só que **aumentar o pool para 32 piorou** (550 req/s). Um trace lento mostrou o motivo: a transação em si levava cerca de 20 ms, sendo 16 ms esperando o lock de linha. Sem o hotspot, os mesmos 500/s passam com p95 de 18 ms, e o fornecedor quente sozinho aguenta 250/s. O gargalo é a combinação: com o banco mais carregado, cada transação segura o lock do fornecedor quente por mais tempo, a fila desse lock cresce, e quem está na fila **ocupa uma conexão do pool**, o que trava todo o resto (*head-of-line blocking*). Um pool maior só deixa mais gente esperando o mesmo lock.
+### O que a investigação mostrou
 
-Caminhos para resolver (não implementados):
+Esta seção corrige uma primeira leitura errada, e o caminho até a resposta é parte do resultado.
 
-- **Saldo particionado:** dividir a conta de um fornecedor muito disputado em N subcontas, com o saldo sendo a soma delas.
-- **`lock_timeout` curto com 503 + `Retry-After`:** limita quanto tempo uma transação segura uma conexão esperando lock.
-- **Fila por fornecedor:** um *bulkhead* que limita quantas requisições do mesmo fornecedor podem estar no banco ao mesmo tempo.
+1. **Primeira hipótese (errada): o lock do fornecedor quente.** Com 500/s, a latência ia a segundos. Um trace mostrava a requisição 1,1 s esperando conexão do pool, e a transação, depois de pegar a conexão, gastando 16 ms em `SELECT … FOR UPDATE`. Daí veio a ideia de limitar a espera por lock com `LOCK_TIMEOUT` (implementado: ao estourar, a API responde **503 + `Retry-After`** e desfaz a transação inteira, inclusive a chave de idempotência, então o retry com a mesma chave executa de verdade). Medido com 50 ms e com 10 ms, o 503 **nunca disparou**.
+2. **Por quê: as esperas por lock existem, mas são curtas.** Amostrando `pg_stat_activity` durante a carga, metade das conexões estava em `Lock:tuple` / `Lock:transactionid`, sempre no `FOR UPDATE`. Pela lei de Little, ~4 esperando a ~600 transações/s dá ~6 ms por espera. Um `lock_timeout` curto o bastante para disparar derrubaria pagamentos legítimos.
+3. **O que pesava de verdade: rastrear 100% das requisições.** O container LGTM tinha acumulado 5,8 GB de traces e usava 129% de CPU **com a API parada**, disputando a máquina com o Postgres. Com amostragem de 10% (`OTEL_TRACES_SAMPLER=parentbased_traceidratio`) e o LGTM recriado, o mesmo cenário de 500/s com hotspot passou de p95 de segundos para **6 a 8 ms**. As medições anteriores também eram injustas: o banco crescia de uma rodada para a outra (até 1,5 milhão de lançamentos).
+4. **O que sobra: colapso metaestável.** Em 1 de 6 rodadas idênticas, o sistema entrou numa fila que não se desfez até o fim: 309 req/s, p95 de 3,9 s. Perto desse nível de carga, um soluço passageiro (checkpoint, GC, flush do LGTM) alonga as transações, a capacidade cai abaixo da carga oferecida e a fila no pool não se recupera. O `lock_timeout` não atua aqui porque a fila não está no lock, está no pool.
+
+Próximo passo, não implementado: **limitar a espera por conexão** (timeout no `Acquire` do pool → 503), que corta a fila exatamente onde ela se forma. O `LOCK_TIMEOUT` continua disponível como proteção contra uma transação que segure lock por muito tempo, e vem desligado por padrão.
+
+Variáveis do stack: `LOCK_TIMEOUT` (ex.: `100ms`; `0` desliga), `DB_POOL_MAX` (padrão 8), `TRACE_SAMPLE` (padrão `0.1`).
 
 ## API
 
@@ -145,6 +154,6 @@ deploy/grafana/    dashboard provisionado
 ## Próximos passos
 
 - Outbox transacional e publicação de eventos (`payment.settled`) em NATS ou Kafka
-- Saldo particionado para fornecedores muito disputados (ver resultados do teste de carga)
+- Timeout no `Acquire` do pool com 503, contra o colapso metaestável visto no teste de carga
 - Estorno e devolução (lançamento reverso, com crédito devolvido)
 - Motor de regras em Rust para alíquotas por NCM e regimes específicos
