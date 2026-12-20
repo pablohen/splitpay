@@ -25,6 +25,11 @@ const HOTSPOT_RATE = (__ENV.HOTSPOT_RATE || '') === '' ? Math.max(1, Math.round(
 const replayMismatch = new Counter('splitpay_replay_mismatch');
 const reconcileFailures = new Counter('splitpay_reconcile_failures');
 const insufficientFunds = new Counter('splitpay_insufficient_funds');
+// 503 = the API shed the request because an account stayed locked past
+// LOCK_TIMEOUT. Expected under overload; counted, not treated as failure.
+const shed = new Counter('splitpay_shed');
+const settledCount = new Counter('splitpay_settled');
+const paymentStatuses = http.expectedStatuses(201, 503);
 
 export const options = {
   setupTimeout: '2m',
@@ -88,11 +93,17 @@ function key() {
   return `${exec.scenario.name}-${exec.vu.idInTest}-${exec.scenario.iterationInTest}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-function post(path, body, idemKey, name) {
-  return http.post(`${API}${path}`, JSON.stringify(body), {
+function post(path, body, idemKey, name, responseCallback) {
+  const params = {
     headers: { 'Content-Type': 'application/json', 'Idempotency-Key': idemKey },
     tags: { name },
-  });
+  };
+  if (responseCallback) params.responseCallback = responseCallback;
+  return http.post(`${API}${path}`, JSON.stringify(body), params);
+}
+
+function pay(body, idemKey, name) {
+  return post('/payments', body, idemKey, name, paymentStatuses);
 }
 
 function pick(arr) { return arr[Math.floor(Math.random() * arr.length)]; }
@@ -109,7 +120,9 @@ function payment(payer, supplier) {
 
 function settled(res) {
   if (res.status === 422) insufficientFunds.add(1);
-  return check(res, { 'payment settled (201)': (r) => r.status === 201 });
+  if (res.status === 503) shed.add(1);
+  if (res.status === 201) settledCount.add(1);
+  return check(res, { 'payment settled or shed (201/503)': (r) => r.status === 201 || r.status === 503 });
 }
 
 export function setup() {
@@ -137,13 +150,13 @@ export function payments(data) {
   const payer = pick(data.ids);
   let supplier = pick(data.ids);
   while (supplier === payer) supplier = pick(data.ids);
-  settled(post('/payments', payment(payer, supplier), key(), 'POST /payments'));
+  settled(pay(payment(payer, supplier), key(), 'POST /payments'));
 }
 
 export function hotspot(data) {
   let payer = pick(data.ids);
   while (payer === data.hot) payer = pick(data.ids);
-  settled(post('/payments', payment(payer, data.hot), key(), 'POST /payments (hotspot)'));
+  settled(pay(payment(payer, data.hot), key(), 'POST /payments (hotspot)'));
 }
 
 export function retries(data) {
@@ -152,8 +165,12 @@ export function retries(data) {
   while (supplier === payer) supplier = pick(data.ids);
   const body = payment(payer, supplier);
   const k = key();
-  const first = post('/payments', body, k, 'POST /payments (retry 1)');
-  const second = post('/payments', body, k, 'POST /payments (retry 2)');
+  const first = pay(body, k, 'POST /payments (retry 1)');
+  if (first.status === 503) { // shed: the key was not stored, nothing to replay
+    shed.add(1);
+    return;
+  }
+  const second = pay(body, k, 'POST /payments (retry 2)');
   const ok = check(second, {
     'retry is a replay': (r) => r.headers['Idempotent-Replayed'] === 'true',
     'retry returns the same payment': (r) => r.status === first.status && r.body === first.body,

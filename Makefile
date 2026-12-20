@@ -1,7 +1,7 @@
 DATABASE_URL ?= postgres://splitpay:splitpay@localhost:55432/splitpay?sslmode=disable
 export DATABASE_URL
 
-.PHONY: db test test-unit run lint up load down
+.PHONY: db test test-unit run lint up load down reset-data
 
 db:
 	docker compose up -d --wait db
@@ -28,3 +28,8 @@ load: up
 
 down:
 	docker compose --profile load down
+
+# Empty the stack's database between load runs so they start alike.
+reset-data:
+	docker compose exec -T db psql -U splitpay -q -c "TRUNCATE participants, accounts, entries, postings, payments, idempotency_keys CASCADE"
+	docker compose restart api
