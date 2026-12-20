@@ -127,13 +127,26 @@ func WithTx(ctx context.Context, pool *pgxpool.Pool, fn func(pgx.Tx) error) erro
 }
 
 func runTx(ctx context.Context, pool *pgxpool.Pool, fn func(pgx.Tx) error) error {
-	d := time.Duration(acquireTimeout.Load())
-	if d <= 0 {
+	if acquireTimeout.Load() <= 0 {
 		return pgx.BeginFunc(ctx, pool, fn)
 	}
-	acqCtx, cancel := context.WithTimeout(ctx, d)
+	return WithConn(ctx, pool, func(conn *pgxpool.Conn) error {
+		return pgx.BeginFunc(ctx, conn, fn)
+	})
+}
+
+// WithConn runs fn on a pool connection, waiting for one no longer than the
+// acquire timeout (ErrPoolBusy otherwise). Reads must go through it too:
+// otherwise they queue without limit and take the connections that the
+// shed writes gave up on.
+func WithConn(ctx context.Context, pool *pgxpool.Pool, fn func(*pgxpool.Conn) error) error {
+	acqCtx := ctx
+	if d := time.Duration(acquireTimeout.Load()); d > 0 {
+		var cancel context.CancelFunc
+		acqCtx, cancel = context.WithTimeout(ctx, d)
+		defer cancel()
+	}
 	conn, err := pool.Acquire(acqCtx)
-	cancel()
 	if err != nil {
 		if ctx.Err() == nil && errors.Is(acqCtx.Err(), context.DeadlineExceeded) {
 			acquireTimeouts.Add(ctx, 1)
@@ -142,7 +155,7 @@ func runTx(ctx context.Context, pool *pgxpool.Pool, fn func(pgx.Tx) error) error
 		return err
 	}
 	defer conn.Release()
-	return pgx.BeginFunc(ctx, conn, fn)
+	return fn(conn)
 }
 
 func retryable(err error) (string, bool) {

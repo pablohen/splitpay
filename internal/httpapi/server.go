@@ -116,21 +116,25 @@ func (s *Server) createParticipant(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) getParticipant(w http.ResponseWriter, r *http.Request) {
-	p, err := payment.GetParticipant(r.Context(), s.pool, r.PathValue("id"))
+	var p payment.Participant
+	err := s.read(r, func(q ledger.Querier) (err error) {
+		p, err = payment.GetParticipant(r.Context(), q, r.PathValue("id"))
+		return err
+	})
 	s.respond(r.Context(), w, http.StatusOK, p, err)
 }
 
 func (s *Server) getBalances(w http.ResponseWriter, r *http.Request) {
-	b, err := payment.GetBalances(r.Context(), s.pool, r.PathValue("id"))
+	var b payment.Balances
+	err := s.read(r, func(q ledger.Querier) (err error) {
+		b, err = payment.GetBalances(r.Context(), q, r.PathValue("id"))
+		return err
+	})
 	s.respond(r.Context(), w, http.StatusOK, b, err)
 }
 
 func (s *Server) getStatement(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if _, err := payment.GetParticipant(r.Context(), s.pool, id); err != nil {
-		s.respond(r.Context(), w, 0, nil, err)
-		return
-	}
 	accounts := map[string]string{"wallet": ledger.Wallet(id), "cbs_credit": ledger.CBSCredit(id), "ibs_credit": ledger.IBSCredit(id)}
 	name := r.URL.Query().Get("account")
 	if name == "" {
@@ -145,7 +149,15 @@ func (s *Server) getStatement(w http.ResponseWriter, r *http.Request) {
 	if limit <= 0 || limit > 500 {
 		limit = 50
 	}
-	lines, err := ledger.Statement(r.Context(), s.pool, account, limit)
+	var lines []ledger.Line
+	err := s.read(r, func(q ledger.Querier) error {
+		if _, err := payment.GetParticipant(r.Context(), q, id); err != nil {
+			return err
+		}
+		var err error
+		lines, err = ledger.Statement(r.Context(), q, account, limit)
+		return err
+	})
 	if lines == nil {
 		lines = []ledger.Line{}
 	}
@@ -176,7 +188,11 @@ func (s *Server) pay(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) getPayment(w http.ResponseWriter, r *http.Request) {
-	p, err := payment.GetPayment(r.Context(), s.pool, r.PathValue("id"))
+	var p payment.Payment
+	err := s.read(r, func(q ledger.Querier) (err error) {
+		p, err = payment.GetPayment(r.Context(), q, r.PathValue("id"))
+		return err
+	})
 	s.respond(r.Context(), w, http.StatusOK, p, err)
 }
 
@@ -275,9 +291,19 @@ func statusFor(err error) int {
 	return 0
 }
 
+// read runs fn on one pool connection, bounded by the acquire timeout.
+func (s *Server) read(r *http.Request, fn func(ledger.Querier) error) error {
+	return store.WithConn(r.Context(), s.pool, func(conn *pgxpool.Conn) error { return fn(conn) })
+}
+
 func (s *Server) respond(ctx context.Context, w http.ResponseWriter, okStatus int, v any, err error) {
 	if err == nil {
 		writeJSON(w, okStatus, v)
+		return
+	}
+	if errors.Is(err, store.ErrPoolBusy) {
+		w.Header().Set("Retry-After", "1")
+		writeJSON(w, http.StatusServiceUnavailable, errBody("servidor sobrecarregado; tente de novo"))
 		return
 	}
 	if status := statusFor(err); status != 0 {

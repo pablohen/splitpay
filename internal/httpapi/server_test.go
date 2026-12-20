@@ -264,3 +264,31 @@ func TestPoolBusyReturns503AndKeyStaysUsable(t *testing.T) {
 		t.Fatalf("retry: %d replayed=%q", res.StatusCode, res.Header.Get("Idempotent-Replayed"))
 	}
 }
+
+// Reads are bounded by the same acquire timeout, so they cannot queue
+// forever and starve writes of connections.
+func TestReadsShedWhenPoolBusy(t *testing.T) {
+	c := newClient(t)
+	buyer := c.company("buyer", "11444777000161", "SP", "3550308")
+	store.SetAcquireTimeout(50 * time.Millisecond)
+	t.Cleanup(func() { store.SetAcquireTimeout(0) })
+	ctx := context.Background()
+	var held []*pgxpool.Conn
+	for range c.pool.Config().MaxConns {
+		conn, err := c.pool.Acquire(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		held = append(held, conn)
+	}
+	res := c.do("GET", "/participants/"+buyer.ID+"/balances", "", nil, nil)
+	for _, conn := range held {
+		conn.Release()
+	}
+	if res.StatusCode != http.StatusServiceUnavailable || res.Header.Get("Retry-After") != "1" {
+		t.Fatalf("busy read: %d", res.StatusCode)
+	}
+	if res := c.do("GET", "/participants/"+buyer.ID+"/balances", "", nil, nil); res.StatusCode != http.StatusOK {
+		t.Fatalf("read after release: %d", res.StatusCode)
+	}
+}
