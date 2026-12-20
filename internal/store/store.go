@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"sort"
+	"sync/atomic"
 	"time"
 
 	"github.com/exaring/otelpgx"
@@ -21,6 +22,9 @@ import (
 
 var txRetries, _ = otel.Meter("github.com/pablohen/splitpay/internal/store").Int64Counter("splitpay.tx.retries",
 	metric.WithDescription("Transactions retried after a deadlock or serialization failure"), metric.WithUnit("{retry}"))
+
+var acquireTimeouts, _ = otel.Meter("github.com/pablohen/splitpay/internal/store").Int64Counter("splitpay.pool.acquire_timeouts",
+	metric.WithDescription("Transactions shed because no pool connection freed up in time"), metric.WithUnit("{request}"))
 
 // RecordPoolStats exports pgxpool metrics (call once, for the app's pool).
 func RecordPoolStats(pool *pgxpool.Pool) error { return otelpgx.RecordStats(pool) }
@@ -88,6 +92,18 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 	})
 }
 
+// ErrPoolBusy means no database connection freed up within the acquire
+// timeout. Nothing ran; the caller may retry later.
+var ErrPoolBusy = errors.New("store: no database connection available (acquire timeout)")
+
+var acquireTimeout atomic.Int64 // nanoseconds; 0 waits as long as ctx allows
+
+// SetAcquireTimeout bounds how long WithTx waits for a pool connection.
+// Under overload this sheds requests at the door instead of letting a queue
+// build in front of the pool, which is what turns a short hiccup into a
+// collapse that never recovers. Zero disables it.
+func SetAcquireTimeout(d time.Duration) { acquireTimeout.Store(int64(d)) }
+
 // WithTx runs fn in a READ COMMITTED transaction and commits it. It retries
 // a few times when Postgres reports a deadlock or serialization failure,
 // which is safe because fn's writes were rolled back.
@@ -95,7 +111,7 @@ func WithTx(ctx context.Context, pool *pgxpool.Pool, fn func(pgx.Tx) error) erro
 	const attempts = 5
 	var err error
 	for i := range attempts {
-		err = pgx.BeginFunc(ctx, pool, fn)
+		err = runTx(ctx, pool, fn)
 		code, ok := retryable(err)
 		if !ok {
 			return err
@@ -108,6 +124,25 @@ func WithTx(ctx context.Context, pool *pgxpool.Pool, fn func(pgx.Tx) error) erro
 		}
 	}
 	return err
+}
+
+func runTx(ctx context.Context, pool *pgxpool.Pool, fn func(pgx.Tx) error) error {
+	d := time.Duration(acquireTimeout.Load())
+	if d <= 0 {
+		return pgx.BeginFunc(ctx, pool, fn)
+	}
+	acqCtx, cancel := context.WithTimeout(ctx, d)
+	conn, err := pool.Acquire(acqCtx)
+	cancel()
+	if err != nil {
+		if ctx.Err() == nil && errors.Is(acqCtx.Err(), context.DeadlineExceeded) {
+			acquireTimeouts.Add(ctx, 1)
+			return ErrPoolBusy
+		}
+		return err
+	}
+	defer conn.Release()
+	return pgx.BeginFunc(ctx, conn, fn)
 }
 
 func retryable(err error) (string, bool) {
