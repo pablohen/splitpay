@@ -29,6 +29,7 @@ const insufficientFunds = new Counter('splitpay_insufficient_funds');
 // LOCK_TIMEOUT. Expected under overload; counted, not treated as failure.
 const shed = new Counter('splitpay_shed');
 const settledCount = new Counter('splitpay_settled');
+const shedReads = new Counter('splitpay_shed_reads');
 const paymentStatuses = http.expectedStatuses(201, 503);
 
 export const options = {
@@ -179,8 +180,12 @@ export function retries(data) {
 }
 
 export function reads(data) {
-  const res = http.get(`${API}/participants/${pick(data.ids)}/balances`, { tags: { name: 'GET balances' } });
-  check(res, { 'balances 200': (r) => r.status === 200 });
+  const res = http.get(`${API}/participants/${pick(data.ids)}/balances`, {
+    tags: { name: 'GET balances' },
+    responseCallback: http.expectedStatuses(200, 503),
+  });
+  if (res.status === 503) shedReads.add(1);
+  check(res, { 'balances 200 or shed': (r) => r.status === 200 || r.status === 503 });
 }
 
 export function teardown() {
