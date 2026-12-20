@@ -231,3 +231,36 @@ func TestBusyAccountReturns503AndKeyStaysUsable(t *testing.T) {
 		t.Fatalf("retry with same key: %d replayed=%q", res.StatusCode, res.Header.Get("Idempotent-Replayed"))
 	}
 }
+
+// With the pool exhausted, a mutation answers 503 + Retry-After without
+// storing the key, and the same key succeeds once connections free up.
+func TestPoolBusyReturns503AndKeyStaysUsable(t *testing.T) {
+	c := newClient(t)
+	sup := c.company("sup", "11222333000181", "MG", "3106200")
+	buyer := c.company("buyer", "11444777000161", "SP", "3550308")
+	c.do("POST", "/participants/"+buyer.ID+"/deposits", "dep", map[string]int{"amount": 100_000}, nil)
+
+	store.SetAcquireTimeout(50 * time.Millisecond)
+	t.Cleanup(func() { store.SetAcquireTimeout(0) })
+	ctx := context.Background()
+	var held []*pgxpool.Conn
+	for range c.pool.Config().MaxConns {
+		conn, err := c.pool.Acquire(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		held = append(held, conn)
+	}
+	body := map[string]any{"payer_id": buyer.ID, "supplier_id": sup.ID, "base": 10_000}
+	res := c.do("POST", "/payments", "pool-key", body, nil)
+	for _, conn := range held {
+		conn.Release()
+	}
+	if res.StatusCode != http.StatusServiceUnavailable || res.Header.Get("Retry-After") != "1" {
+		t.Fatalf("busy pool: %d", res.StatusCode)
+	}
+	res = c.do("POST", "/payments", "pool-key", body, nil)
+	if res.StatusCode != http.StatusCreated || res.Header.Get("Idempotent-Replayed") != "" {
+		t.Fatalf("retry: %d replayed=%q", res.StatusCode, res.Header.Get("Idempotent-Replayed"))
+	}
+}

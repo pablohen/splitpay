@@ -70,7 +70,12 @@ func run(log *slog.Logger) error {
 		return fmt.Errorf("LOCK_TIMEOUT: %w", err)
 	}
 	payment.SetLockTimeout(lockTimeout)
-	log.Info("config", "lock_timeout", lockTimeout.String())
+	acquireTimeout, err := time.ParseDuration(envOr("ACQUIRE_TIMEOUT", "0"))
+	if err != nil {
+		return fmt.Errorf("ACQUIRE_TIMEOUT: %w", err)
+	}
+	store.SetAcquireTimeout(acquireTimeout)
+	log.Info("config", "lock_timeout", lockTimeout.String(), "acquire_timeout", acquireTimeout.String())
 
 	addr := ":" + envOr("PORT", "8080")
 	srv := &http.Server{

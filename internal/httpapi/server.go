@@ -225,6 +225,9 @@ func (s *Server) mutation(w http.ResponseWriter, r *http.Request, scope string, 
 	switch {
 	case errors.Is(err, errKeyReused):
 		writeJSON(w, http.StatusUnprocessableEntity, errBody(err.Error()))
+	case errors.Is(err, store.ErrPoolBusy):
+		w.Header().Set("Retry-After", "1")
+		writeJSON(w, http.StatusServiceUnavailable, errBody("servidor sobrecarregado; tente de novo com a mesma Idempotency-Key"))
 	case errors.Is(err, ledger.ErrLockTimeout):
 		// Transient: the whole transaction, idempotency key included, was
 		// rolled back, so retrying with the same key is safe and will run.
