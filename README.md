@@ -1,5 +1,7 @@
 # splitpay
 
+[![ci](https://github.com/pablohen/splitpay/actions/workflows/ci.yml/badge.svg)](https://github.com/pablohen/splitpay/actions/workflows/ci.yml)
+
 Simulador de **split payment de CBS/IBS** da reforma tributária brasileira, em Go puro (stdlib `net/http` + Postgres via `pgx`, sem framework).
 
 No split payment, o próprio pagamento já separa o imposto: quando uma empresa paga outra, o PSP manda a CBS para a União e o IBS para o estado e o município de destino, e só o resto chega ao fornecedor. Em 2027 isso começa de forma facultativa e gradual nas operações entre empresas. Este projeto modela esse fluxo sobre um **ledger de partidas dobradas**.
