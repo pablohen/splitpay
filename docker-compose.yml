@@ -23,6 +23,7 @@ services:
       OTEL_TRACES_SAMPLER: parentbased_traceidratio
       OTEL_TRACES_SAMPLER_ARG: ${TRACE_SAMPLE:-0.1}
       LOCK_TIMEOUT: ${LOCK_TIMEOUT:-0}
+      ACQUIRE_TIMEOUT: ${ACQUIRE_TIMEOUT:-0}
     ports:
       - "8080:8080"
     depends_on:
@@ -54,7 +55,7 @@ services:
     volumes:
       - ./loadtest:/scripts:ro
     environment:
-      API: http://api:8080
+      API: ${API:-http://api:8080}
       RATE: ${RATE:-150}
       DURATION: ${DURATION:-1m}
       HOTSPOT_RATE: ${HOTSPOT_RATE:-}
