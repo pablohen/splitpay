@@ -1,0 +1,38 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: splitpay
+          POSTGRES_PASSWORD: splitpay
+          POSTGRES_DB: splitpay
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U splitpay"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      DATABASE_URL: postgres://splitpay:splitpay@localhost:5432/splitpay?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: test -z "$(gofmt -l .)"
+      - run: go vet ./...
+      - run: go test -race -count=1 ./...
+      - name: fuzz (short)
+        run: |
+          go test -run=^$ -fuzz=FuzzSplitInvariants -fuzztime=20s ./internal/tax/
+          go test -run=^$ -fuzz=FuzzAllocateSumsToTotal -fuzztime=20s ./internal/money/
